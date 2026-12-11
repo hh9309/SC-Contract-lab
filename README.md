@@ -20,6 +20,12 @@ npm run build
 NODE_ENV=production npm start
 ```
 
+## 部署说明
+
+模块 08「运行代码」优先调用项目内置的 `/api/run-python` 接口（Express + 本地 `python3`）；在 GitHub Pages 等纯静态部署中该接口不存在，会自动切换到浏览器内 Python 内核（Pyodide，首次运行从 CDN 加载，之后走缓存），无需后端即可执行当前的 NumPy / SciPy 脚本并渲染图表。
+
+如需离线或内网自托管，可将 Pyodide 发行包放到站点目录，并通过环境变量 `VITE_PYODIDE_INDEX_URL` 或全局变量 `window.__CONTRACTLAB_PYODIDE_URL__` 指向该目录。
+
 ## 大模型配置
 
 AI 功能（模块 09）的 API-Key 由用户在浏览器端自行填写，不依赖服务端环境变量：

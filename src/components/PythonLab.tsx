@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ContractParams, ContractType, DemandConfig, MarketEconomics } from '../engine/contractMath';
 import { PythonMode, generatePythonScript } from '../engine/pythonGenerator';
+import { PythonRunResult } from '../engine/pythonHarness';
+import { PythonRuntimeUnavailableError, runPythonInBrowser } from '../engine/browserPythonRunner';
 import { Check, Copy, Download, Loader2, Play, RotateCcw } from 'lucide-react';
 
 interface PythonLabProps {
@@ -36,14 +38,6 @@ interface PythonFigureData {
   refLines: PlotRefLine[];
 }
 
-interface RunOutput {
-  stdout: string;
-  stderr: string;
-  figures: PythonFigureData[];
-  imageBase64?: string;
-  durationMs: number;
-}
-
 const MODE_OPTIONS: Array<{ id: PythonMode; label: string }> = [
   { id: 'exact', label: 'SciPy 精确积分求解' },
   { id: 'sweep', label: '批量均衡参数扫描' },
@@ -66,6 +60,40 @@ function parseStdoutTable(stdout: string): { headers: string[]; rows: string[][]
   const rows = lines.slice(1).map(splitRow).filter((r) => r.length === headers.length);
   if (rows.length === 0) return null;
   return { headers, rows };
+}
+
+const PYTHON_API_ENDPOINT = '/api/run-python';
+const PYTHON_API_TIMEOUT_MS = 15000;
+
+/**
+ * 优先调用项目内置的服务端 Python 沙箱接口。
+ * 纯静态部署（如 GitHub Pages）或本地缺少 python3 时返回 null，
+ * 由调用方切换到浏览器内 Python 运行时，避免把 HTML 404 页面当成 JSON 解析。
+ */
+async function runOnServer(code: string): Promise<PythonRunResult | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), PYTHON_API_TIMEOUT_MS);
+  try {
+    const resp = await fetch(PYTHON_API_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+      signal: controller.signal,
+    });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || !contentType.includes('application/json')) {
+      return null;
+    }
+    const data = (await resp.json()) as PythonRunResult | null;
+    if (!data || typeof data !== 'object') {
+      return null;
+    }
+    return { ...data, runtime: 'server' };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 function PythonSvgFigure({ figure }: { figure: PythonFigureData }) {
@@ -310,8 +338,9 @@ export function PythonLab({ contractType, econ, demand, params }: PythonLabProps
   const [isEdited, setIsEdited] = useState<boolean>(false);
   const [copied, setCopied] = useState(false);
   const [running, setRunning] = useState(false);
+  const [runPhase, setRunPhase] = useState('');
   const [runError, setRunError] = useState('');
-  const [output, setOutput] = useState<RunOutput | null>(null);
+  const [output, setOutput] = useState<PythonRunResult | null>(null);
 
   useEffect(() => {
     if (!isEdited) {
@@ -348,21 +377,26 @@ export function PythonLab({ contractType, econ, demand, params }: PythonLabProps
   const handleRun = async () => {
     setRunning(true);
     setRunError('');
+    setRunPhase('正在提交数值脚本…');
     try {
-      const resp = await fetch('/api/run-python', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: codeText }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setRunError(data.error || 'Python 脚本执行失败');
-      } else {
-        setOutput(data as RunOutput);
+      const serverResult = await runOnServer(codeText);
+      if (serverResult) {
+        setOutput(serverResult);
+        return;
       }
+      // 静态部署（如 GitHub Pages）没有 /api/run-python 接口，改为在浏览器内直接执行
+      const browserResult = await runPythonInBrowser(codeText, setRunPhase);
+      setOutput(browserResult);
     } catch (err: unknown) {
-      setRunError(err instanceof Error ? err.message : '网络请求异常');
+      if (err instanceof PythonRuntimeUnavailableError) {
+        setRunError(
+          `${err.message} 可先执行 npm run dev 在本地以服务端模式运行，或确认当前网络可访问 CDN 后重试。`
+        );
+      } else {
+        setRunError(err instanceof Error ? err.message : 'Python 脚本执行失败');
+      }
     } finally {
+      setRunPhase('');
       setRunning(false);
     }
   };
@@ -462,16 +496,29 @@ export function PythonLab({ contractType, econ, demand, params }: PythonLabProps
 
         {/* Right: Execution Output Window */}
         <div className="xl:col-span-6 flex flex-col space-y-3 bg-slate-50/70 border border-slate-200 rounded-lg p-4">
-          <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-2.5 gap-3">
             <span className="text-xs font-semibold text-slate-900">
               运行输出窗口（图表 · 数据表 · 控制台）
             </span>
-            {output && (
-              <span className="text-[11px] font-mono-num text-slate-500">
-                耗时 {output.durationMs} ms
-              </span>
-            )}
+            <span className="flex items-center gap-2 shrink-0">
+              {output?.runtime && (
+                <span className="text-[10px] px-2 py-0.5 rounded-full border border-teal-200 bg-teal-50 text-teal-800">
+                  {output.runtime === 'server' ? '服务端 Python 沙箱' : '浏览器内 Python 内核'}
+                </span>
+              )}
+              {output && (
+                <span className="text-[11px] font-mono-num text-slate-500">
+                  耗时 {output.durationMs} ms
+                </span>
+              )}
+            </span>
           </div>
+
+          {running && runPhase && (
+            <div className="p-3 text-xs bg-sky-50 border border-sky-200 text-sky-800 rounded-md">
+              {runPhase}
+            </div>
+          )}
 
           {runError && (
             <div className="p-3 text-xs bg-rose-50 border border-rose-200 text-rose-800 rounded-md">
@@ -479,11 +526,11 @@ export function PythonLab({ contractType, econ, demand, params }: PythonLabProps
             </div>
           )}
 
-          {!output && !runError && (
+          {!output && !runError && !running && (
             <div className="flex-1 flex flex-col items-center justify-center text-center py-14 px-4 space-y-2">
               <div className="text-sm font-medium text-slate-700">点击上方「运行代码」执行数值验证</div>
               <p className="text-xs text-slate-500 max-w-md leading-relaxed">
-                项目内将直接运行当前 Python 脚本并渲染英文坐标轴图表、结构化结果表与标准输出；点击「复制代码」可复制到本地 Jupyter / PyCharm 环境直接运行。
+                项目内将直接运行当前 Python 脚本并渲染英文坐标轴图表、结构化结果表与标准输出；静态部署时自动切换到浏览器内 Python 内核执行，无需后端接口。
               </p>
             </div>
           )}
